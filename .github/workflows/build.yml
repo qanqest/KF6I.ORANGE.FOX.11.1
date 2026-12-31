@@ -1,0 +1,127 @@
+name: Build OrangeFox Recovery
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build OrangeFox for TECNO_KF6i
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 6144
+          swap-size-mb: 8192
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+
+      - name: Checkout Device Tree
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          set -exo pipefail
+          sudo apt-get update
+          sudo apt-get install -y git aria2 curl wget python3 python-is-python3 build-essential zip unzip libncurses5 libncursesw5 libssl-dev lz4 cpio rsync bc bison flex
+          mkdir -p ~/.local/bin
+          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.local/bin/repo
+          chmod a+rx ~/.local/bin/repo
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Restore TWRP 11 & OrangeFox 11.0 Cache
+        id: cache-ofox
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/ofox/fox_11.0
+          key: ofox-11.0-twrp11-v1
+          restore-keys: |
+            ofox-11.0-twrp11-
+
+      - name: Sync TWRP 11 & OrangeFox 11.0 Recovery
+        if: steps.cache-ofox.outputs.cache-hit != 'true'
+        run: |
+          set -exo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          export WORK_DIR="$GITHUB_WORKSPACE/ofox/fox_11.0"
+          mkdir -p "$WORK_DIR"
+          cd "$WORK_DIR"
+          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-11
+          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags --optimized-fetch --fail-fast 2>&1 | tee "$GITHUB_WORKSPACE/sync.log"
+          rm -rf "$WORK_DIR/bootable/recovery"
+          git clone --depth=1 https://gitlab.com/OrangeFox/bootable/Recovery.git -b fox_11.0 "$WORK_DIR/bootable/recovery"
+          rm -rf "$WORK_DIR/vendor/recovery"
+          git clone --depth=1 https://gitlab.com/OrangeFox/vendor/recovery.git -b fox_11.0 "$WORK_DIR/vendor/recovery"
+
+      - name: Copy & Patch TECNO_KF6i Device Tree
+        run: |
+          set -exo pipefail
+          export WORK_DIR="$GITHUB_WORKSPACE/ofox/fox_11.0"
+          DEVICE_TREE="$WORK_DIR/device/tecno/TECNO_KF6i"
+          rm -rf "$DEVICE_TREE"
+          mkdir -p "$DEVICE_TREE"
+          rsync -a --exclude='.git' --exclude='/ofox' --exclude='/sync.log' --exclude='/lunch.log' --exclude='/build.log' "$GITHUB_WORKSPACE/" "$DEVICE_TREE/"
+          for f in AndroidProducts.mk BoardConfig.mk omni_TECNO_KF6i.mk vendorsetup.sh prebuilt/kernel prebuilt/dtb.img; do
+            if [ ! -s "$DEVICE_TREE/$f" ]; then
+              echo "::error::Device tree file is missing from the repository root: $f"
+              exit 1
+            fi
+          done
+          if grep -Eq '^[[:space:]]*BOARD_RAMDISK_USE_LZMA[[:space:]]*:=[[:space:]]*true' "$DEVICE_TREE/BoardConfig.mk"; then
+            echo "::error::BoardConfig.mk still enables LZMA, which this kernel cannot unpack"
+            exit 1
+          fi
+          sed -i 's|vendor/omni/config/common.mk|vendor/twrp/config/common.mk|g' "$DEVICE_TREE/omni_TECNO_KF6i.mk"
+          sed -i 's|full_base_telephony.mk|aosp_base.mk|g' "$DEVICE_TREE/omni_TECNO_KF6i.mk"
+
+      - name: Compile OrangeFox Recovery
+        run: |
+          set -exo pipefail
+          export WORK_DIR="$GITHUB_WORKSPACE/ofox/fox_11.0"
+          cd "$WORK_DIR"
+          source build/envsetup.sh
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export FOX_BUILD_DEVICE=TECNO_KF6i
+          export TW_THEME=portrait_hdpi
+          export TARGET_SCREEN_WIDTH=720
+          export TARGET_SCREEN_HEIGHT=1600
+          export TEMPORARY_DISABLE_PATH_RESTRICTIONS=true
+          export DISABLE_ARTIFACT_PATH_REQUIREMENTS=true
+          export PRODUCT_ENFORCE_ARTIFACT_PATH_REQUIREMENTS=false
+          if ! lunch omni_TECNO_KF6i-eng > "$GITHUB_WORKSPACE/lunch.log" 2>&1; then
+            cat "$GITHUB_WORKSPACE/lunch.log"
+            exit 1
+          fi
+          cat "$GITHUB_WORKSPACE/lunch.log"
+          if [ "${TARGET_PRODUCT:-}" != "omni_TECNO_KF6i" ]; then
+            echo "ERROR: lunch did not select omni_TECNO_KF6i (got TARGET_PRODUCT=${TARGET_PRODUCT:-none})"
+            ls -la "$WORK_DIR/device/tecno/TECNO_KF6i"
+            exit 1
+          fi
+          EXPECTED_PRODUCT_OUT="$WORK_DIR/out/target/product/TECNO_KF6i"
+          if [ -z "${ANDROID_PRODUCT_OUT:-}" ] || [ "$(realpath -m "$ANDROID_PRODUCT_OUT")" != "$(realpath -m "$EXPECTED_PRODUCT_OUT")" ]; then
+            echo "ERROR: unexpected ANDROID_PRODUCT_OUT (got ${ANDROID_PRODUCT_OUT:-none}, expected $EXPECTED_PRODUCT_OUT)"
+            exit 1
+          fi
+          rm -f "$EXPECTED_PRODUCT_OUT/recovery.img" "$EXPECTED_PRODUCT_OUT/boot.img" "$EXPECTED_PRODUCT_OUT"/OrangeFox*.zip
+          mka bootimage 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          if [ ! -s "$EXPECTED_PRODUCT_OUT/boot.img" ]; then
+            echo "ERROR: bootimage completed but produced no non-empty boot.img in $EXPECTED_PRODUCT_OUT"
+            echo "Product output contents:"
+            find "$EXPECTED_PRODUCT_OUT" -maxdepth 1 -type f -printf '%f\n' | sort
+            exit 1
+          fi
+
+      - name: Upload Built OrangeFox Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-TECNO_KF6i
+          path: |
+            ${{ github.workspace }}/ofox/fox_11.0/out/target/product/TECNO_KF6i/boot.img
+            ${{ github.workspace }}/ofox/fox_11.0/out/target/product/TECNO_KF6i/OrangeFox*.zip
+          if-no-files-found: error

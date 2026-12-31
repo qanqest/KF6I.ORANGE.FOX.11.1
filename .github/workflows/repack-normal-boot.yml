@@ -1,0 +1,264 @@
+name: Build Merged Normal-Boot OrangeFox Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      stock_boot_url:
+        description: HTTPS download URL for boot.img from the exact firmware installed on the phone
+        required: true
+        default: "https://github.com/qanqest/KF6I.ORANGE.FOX.11.1/raw/main/stock/boot.img"
+        type: string
+      recovery_artifact_run_id:
+        description: Successful build.yml run ID (blank selects the latest successful run on main)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  repack:
+    name: Merge TECNO_KF6i stock + OrangeFox ramdisk
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Install image tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl unzip python3 cpio lz4 gzip
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Download official MagiskBoot
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_json="$(curl --fail --silent --show-error --location \
+            --retry 5 --retry-delay 2 --retry-all-errors \
+            https://api.github.com/repos/topjohnwu/Magisk/releases/latest)"
+          apk_url="$(python3 -c '
+          import json, sys
+          release = json.load(sys.stdin)
+          assets = release.get("assets", [])
+          matches = [asset["browser_download_url"] for asset in assets
+                     if asset.get("name", "").startswith("Magisk-v")
+                     and asset.get("name", "").endswith(".apk")]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one official Magisk release APK")
+          print(matches[0])
+          ' <<< "$release_json")"
+          curl --fail --silent --show-error --location \
+            --retry 5 --retry-delay 2 --retry-all-errors \
+            "$apk_url" -o "$RUNNER_TEMP/Magisk.apk"
+          test -s "$RUNNER_TEMP/Magisk.apk" || {
+            echo "::error::Official Magisk release APK download is empty"
+            exit 1
+          }
+          unzip -p "$RUNNER_TEMP/Magisk.apk" lib/x86_64/libmagiskboot.so > "$RUNNER_TEMP/magiskboot"
+          chmod 0755 "$RUNNER_TEMP/magiskboot"
+          "$RUNNER_TEMP/magiskboot" sha1 "$RUNNER_TEMP/Magisk.apk" >/dev/null
+          echo "MAGISKBOOT=$RUNNER_TEMP/magiskboot" >> "$GITHUB_ENV"
+          echo "Using $(basename "$apk_url") from the official topjohnwu/Magisk release."
+
+      - name: Download stock and OrangeFox images
+        shell: bash
+        env:
+          STOCK_BOOT_URL: ${{ inputs.stock_boot_url }}
+          RECOVERY_ARTIFACT_RUN_ID: ${{ inputs.recovery_artifact_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$STOCK_BOOT_URL" in
+            https://*) ;;
+            *)
+              echo "::error::stock_boot_url must be a non-empty HTTPS URL to the exact stock boot.img"
+              exit 1
+              ;;
+          esac
+
+          work="$GITHUB_WORKSPACE/work"
+          mkdir -p "$work/stock/unpack" "$work/ofox/unpack" "$work/merged" "$work/verify"
+          stock_boot="$work/stock/boot.img"
+          if ! curl --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' "$STOCK_BOOT_URL" -o "$stock_boot"; then
+            echo "::error::Failed to download the stock boot image from stock_boot_url"
+            exit 1
+          fi
+          if [ ! -s "$stock_boot" ]; then
+            echo "::error::Stock boot image download is missing or empty"
+            exit 1
+          fi
+
+          run_id="$RECOVERY_ARTIFACT_RUN_ID"
+          if [ -z "$run_id" ]; then
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
+              --branch main --status success --limit 1 --json databaseId \
+              --jq '.[0].databaseId // empty')"
+          fi
+          if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::No successful build.yml run was found, or recovery_artifact_run_id is not numeric"
+            exit 1
+          fi
+          echo "Using OrangeFox artifact from workflow run $run_id"
+          if ! gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+            --name OrangeFox-TECNO_KF6i --dir "$work/ofox"; then
+            echo "::error::Unable to download OrangeFox-TECNO_KF6i from workflow run $run_id"
+            exit 1
+          fi
+          recovery_boot="$(find "$work/ofox" -maxdepth 3 -type f -name 'boot.img' | head -n 1)"
+          if [ -z "$recovery_boot" ] || [ ! -s "$recovery_boot" ]; then
+            echo "::error::OrangeFox recovery boot.img is missing or empty in run $run_id artifact"
+            exit 1
+          fi
+
+          echo "STOCK_BOOT=$stock_boot" >> "$GITHUB_ENV"
+          echo "RECOVERY_BOOT=$recovery_boot" >> "$GITHUB_ENV"
+          echo "REPACK_WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Unpack and merge ramdisks safely
+        shell: bash
+        run: |
+          set -euo pipefail
+          stock_unpack="$REPACK_WORK/stock/unpack"
+          ofox_unpack="$REPACK_WORK/ofox/unpack"
+          stock_root="$REPACK_WORK/stock/root"
+          ofox_root="$REPACK_WORK/ofox/root"
+          merged_root="$REPACK_WORK/merged/root"
+          sudo rm -rf "$stock_root" "$ofox_root" "$merged_root"
+          mkdir -p "$stock_root" "$ofox_root" "$merged_root"
+
+          if ! (cd "$stock_unpack" && "$MAGISKBOOT" unpack -h "$STOCK_BOOT") \
+            > "$REPACK_WORK/stock/unpack.log" 2>&1; then
+            tail -50 "$REPACK_WORK/stock/unpack.log"
+            echo "::error::Unable to unpack the supplied stock boot image"
+            exit 1
+          fi
+          if ! (cd "$ofox_unpack" && "$MAGISKBOOT" unpack -h "$RECOVERY_BOOT") \
+            > "$REPACK_WORK/ofox/unpack.log" 2>&1; then
+            tail -50 "$REPACK_WORK/ofox/unpack.log"
+            echo "::error::Unable to unpack the OrangeFox recovery boot image"
+            exit 1
+          fi
+
+          stock_ramdisk="$stock_unpack/ramdisk.cpio"
+          recovery_ramdisk="$ofox_unpack/ramdisk.cpio"
+          for component in "$stock_ramdisk" "$recovery_ramdisk"; do
+            if [ ! -s "$component" ]; then
+              echo "::error::Required non-empty ramdisk component not found: $component"
+              exit 1
+            fi
+          done
+
+          if ! (cd "$stock_root" && sudo "$MAGISKBOOT" cpio "$stock_ramdisk" extract) \
+            > "$REPACK_WORK/stock/extract.log" 2>&1; then
+            tail -50 "$REPACK_WORK/stock/extract.log"
+            echo "::error::Unable to extract the stock ramdisk"
+            exit 1
+          fi
+          if ! (cd "$ofox_root" && sudo "$MAGISKBOOT" cpio "$recovery_ramdisk" extract) \
+            > "$REPACK_WORK/ofox/extract.log" 2>&1; then
+            tail -50 "$REPACK_WORK/ofox/extract.log"
+            echo "::error::Unable to extract the OrangeFox ramdisk"
+            exit 1
+          fi
+
+          # Use the whole OrangeFox ramdisk (init, libs and rc files must stay matched)
+          # and add only the stock first_stage_ramdisk, which normal Android boot needs.
+          if ! sudo test -d "$stock_root/first_stage_ramdisk"; then
+            echo "::error::Stock boot.img has no first_stage_ramdisk"
+            exit 1
+          fi
+          sudo cp -a "$ofox_root/." "$merged_root/"
+          sudo rm -rf "$merged_root/first_stage_ramdisk"
+          sudo cp -a "$stock_root/first_stage_ramdisk" "$merged_root/"
+          # First-stage init loads any stock ramdisk kernel modules from here.
+          if sudo test -d "$stock_root/lib/modules"; then
+            sudo mkdir -p "$merged_root/lib"
+            sudo cp -a "$stock_root/lib/modules" "$merged_root/lib/"
+          fi
+
+          merged_cpio="$REPACK_WORK/merged/ramdisk.cpio"
+          (cd "$merged_root" && sudo find . -mindepth 1 | sort | sudo cpio -o -H newc -R 0:0 --quiet) > "$merged_cpio"
+          sudo cp "$merged_cpio" "$stock_unpack/ramdisk.cpio"
+
+          merged_size="$(stat -c%s "$merged_cpio")"
+          echo "Merged ramdisk size (uncompressed): $merged_size bytes"
+
+          out_boot="$REPACK_WORK/boot_orangefox_normal.img"
+          if ! (cd "$stock_unpack" && "$MAGISKBOOT" repack "$STOCK_BOOT" "$out_boot") \
+            > "$REPACK_WORK/merged/repack.log" 2>&1; then
+            tail -50 "$REPACK_WORK/merged/repack.log"
+            echo "::error::magiskboot repack failed"
+            exit 1
+          fi
+
+          out_size="$(stat -c%s "$out_boot")"
+          max_size=33554432
+          echo "Repacked boot image size: $out_size bytes (limit: $max_size bytes)"
+          if [ "$out_size" -gt "$max_size" ]; then
+            echo "::error::Repacked boot image exceeds 32 MiB partition limit ($out_size > $max_size)"
+            exit 1
+          fi
+
+          echo "OUT_BOOT=$out_boot" >> "$GITHUB_ENV"
+
+      - name: Verify repacked boot image
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_unpack="$REPACK_WORK/verify/unpack"
+          verify_root="$REPACK_WORK/verify/root"
+          sudo rm -rf "$verify_unpack" "$verify_root"
+          mkdir -p "$verify_unpack" "$verify_root"
+
+          if ! (cd "$verify_unpack" && "$MAGISKBOOT" unpack -h "$OUT_BOOT") \
+            > "$REPACK_WORK/verify/unpack.log" 2>&1; then
+            tail -50 "$REPACK_WORK/verify/unpack.log"
+            echo "::error::Unable to unpack the repacked boot image"
+            exit 1
+          fi
+          if ! (cd "$verify_root" && sudo "$MAGISKBOOT" cpio "$verify_unpack/ramdisk.cpio" extract) \
+            > "$REPACK_WORK/verify/extract.log" 2>&1; then
+            tail -50 "$REPACK_WORK/verify/extract.log"
+            echo "::error::Unable to inspect the repacked ramdisk"
+            exit 1
+          fi
+
+          for required in \
+            "first_stage_ramdisk/fstab.mt6765" \
+            "first_stage_ramdisk/system/bin/e2fsck" \
+            "init" \
+            "system/bin/init" \
+            "system/bin/recovery"; do
+            if ! sudo test -e "$verify_root/$required" && ! sudo test -L "$verify_root/$required"; then
+              echo "::error::Repacked ramdisk is missing required entry: $required"
+              exit 1
+            fi
+          done
+
+          # Every OrangeFox file must reach the final image unchanged.
+          (
+            cd "$REPACK_WORK/ofox/root"
+            sudo find . -type f ! -path './first_stage_ramdisk/*' ! -path './lib/modules/*' -print0 |
+              while IFS= read -r -d '' f; do
+                if ! sudo cmp -s "$f" "$verify_root/$f"; then
+                  echo "::error::File differs from OrangeFox: $f"
+                  exit 1
+                fi
+              done
+          )
+          echo "Verification passed: OrangeFox files are unchanged and first-stage files are present."
+          ls -lh "$OUT_BOOT"
+          sha256sum "$OUT_BOOT"
+
+      - name: Upload merged normal-boot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-TECNO_KF6i-Merged-Normal-Boot
+          path: work/boot_orangefox_normal.img
+          if-no-files-found: error
